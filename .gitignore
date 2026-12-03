@@ -1,0 +1,8 @@
+build/
+dist/
+__pycache__/
+*.spec
+*.pyc
+shot.png
+_deploy_test.py
+_shot.py
