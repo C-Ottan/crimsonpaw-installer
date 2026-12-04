@@ -117,9 +117,9 @@ class SSH:
         pw = self.password.replace("'", "'\"'\"'")
         return f"echo '{pw}' | sudo -S -p '' bash -lc {shlex.quote(cmd)}"
 
-    def run(self, cmd: str, timeout=300, check=False):
+    def run(self, cmd: str, timeout=300, check=False, pty=True):
         stdin, stdout, stderr = self.client.exec_command(
-            self._wrap(cmd), timeout=timeout, get_pty=True)
+            self._wrap(cmd), timeout=timeout, get_pty=pty)
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
         code = stdout.channel.recv_exit_status()
@@ -143,14 +143,16 @@ class SSH:
         alive server-side no matter what the client does.
         """
         self.run(f"rm -f {logfile} {logfile}.rc")
+        # No pty here: with a pty the backgrounded job is killed when the
+        # channel closes, so the work dies and the rc file is never written.
         self.run(
             f"setsid nohup bash -c {shlex.quote(cmd + '; echo $? > ' + logfile + '.rc')} "
-            f"> {logfile} 2>&1 < /dev/null &")
+            f"> {logfile} 2>&1 < /dev/null &", pty=False)
         waited = 0
         while waited < timeout:
             time.sleep(poll)
             waited += poll
-            code, rc = self.run(f"cat {logfile}.rc 2>/dev/null")
+            code, rc = self.run(f"cat {logfile}.rc 2>/dev/null || true")
             if rc.strip():
                 return int(rc.strip().splitlines()[-1])
             if waited % 60 == 0:
@@ -530,18 +532,227 @@ GEMINI_API_KEY=
             self.log(f"[!] logo upload failed: {e}")
             return ""
 
-    def run_presetup(self):
-        self.set_pct(40)
-        self.log("[*] Running pre-setup.sh (deps, venv, nginx, ufw, systemd)")
-        self.ssh.run(f"chmod +x {self.dir}/pre-setup.sh")
-        logf = "/tmp/cp_presetup.log"
-        # Longest step by far (apt, venv, cert, nginx, ufw, systemd) — detached.
-        code = self.ssh.run_long(
-            f"cd {self.dir} && bash pre-setup.sh", logf, timeout=3600)
-        self.ssh.tail(logf, 30)
+    # ── VPS provisioning (mirrors pre-setup.sh, natively) ────────────────────
+
+    def install_packages(self):
+        self.set_pct(34)
+        self.log("[*] Installing system packages (nginx, ufw, fail2ban, certbot…)")
+        env = "DEBIAN_FRONTEND=noninteractive"
+        pkgs = ("python3 python3-pip python3-venv python3-dev build-essential "
+                "ufw nginx curl wget jq fail2ban sqlite3 git openssl certbot "
+                "python3-certbot-nginx")
+        self.ssh.try_cmds("system packages", [
+            ("apt-get install", f"{env} apt-get install -y --no-install-recommends {pkgs}"),
+            ("apt install", f"{env} apt install -y --no-install-recommends {pkgs}"),
+            ("apt-get --fix-missing",
+             f"{env} apt-get install -y --fix-missing {pkgs}"),
+        ], timeout=1800)
+        # Apache would fight nginx for 80/443.
+        self.ssh.run("systemctl stop apache2 2>/dev/null; "
+                     "systemctl disable apache2 2>/dev/null; true")
+        for d in ("audit_assets", "scratch", "victims"):
+            self.ssh.run(f"mkdir -p {self.dir}/{d}")
+        self.ssh.run(f"mkdir -p {self.backup_root}")
+
+    def configure_nginx(self):
+        self.set_pct(58)
+        self.log("[*] Configuring nginx reverse proxy and Cloudflare real-IP")
+
+        # Real-IP restoration so logs and the app see the visitor, not Cloudflare.
+        cf4 = self.ssh.run(
+            "curl -s --max-time 10 https://www.cloudflare.com/ips-v4 || true")[1]
+        cf6 = self.ssh.run(
+            "curl -s --max-time 10 https://www.cloudflare.com/ips-v6 || true")[1]
+        lines = ["# Cloudflare official real-IP ranges"]
+        v4 = [c.strip() for c in cf4.split() if "/" in c]
+        v6 = [c.strip() for c in cf6.split() if "/" in c]
+        if not v4:
+            v4 = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+                  "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+                  "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+                  "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+                  "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22"]
+            self.log("[!] Cloudflare range fetch failed — using built-in list")
+        lines += [f"set_real_ip_from {c};" for c in v4]
+        lines += [f"set_real_ip_from {c};" for c in v6]
+        lines += ["real_ip_header CF-Connecting-IP;", "real_ip_recursive on;"]
+        self.ssh.write_file("/etc/nginx/conf.d/cloudflare_real_ip.conf",
+                            "\n".join(lines) + "\n")
+
+        # Self-signed origin cert so Cloudflare Full/Strict works.
+        self.ssh.run(
+            "mkdir -p /etc/ssl/certs /etc/ssl/private; "
+            "if [ ! -f /etc/ssl/certs/icebadger.crt ]; then "
+            "openssl req -x509 -nodes -days 3650 -newkey rsa:2048 "
+            "-keyout /etc/ssl/private/icebadger.key "
+            "-out /etc/ssl/certs/icebadger.crt -subj '/CN=icebadger-edge'; fi; "
+            "chmod 600 /etc/ssl/private/icebadger.key; "
+            "chmod 644 /etc/ssl/certs/icebadger.crt", timeout=180)
+
+        # Only add IPv6 listeners when the kernel actually has IPv6, otherwise
+        # nginx fails to bind.
+        has6 = self.ssh.ok(
+            "test -f /proc/net/if_inet6 && ip -6 addr show 2>/dev/null | grep -q inet6")
+        d80 = "    listen [::]:80 default_server;" if has6 else ""
+        d443 = "    listen [::]:443 ssl default_server;" if has6 else ""
+        p80 = "    listen [::]:80;" if has6 else ""
+        p443 = "    listen [::]:443 ssl;" if has6 else ""
+
+        site = f"""# Direct-to-IP scanner shield: drop raw IP bots silently.
+server {{
+    listen 80 default_server;
+{d80}
+    listen 443 ssl default_server;
+{d443}
+    ssl_certificate /etc/ssl/certs/icebadger.crt;
+    ssl_certificate_key /etc/ssl/private/icebadger.key;
+    server_name _;
+    return 444;
+}}
+
+# Reverse proxy for any domain arriving through Cloudflare.
+server {{
+    listen 80;
+{p80}
+    listen 443 ssl;
+{p443}
+    server_name ~^(?<domain>.+)$;
+
+    ssl_certificate /etc/ssl/certs/icebadger.crt;
+    ssl_certificate_key /etc/ssl/private/icebadger.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+
+    client_max_body_size 50M;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+
+    location / {{
+        proxy_pass http://127.0.0.1:5000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_set_header CF-IPCountry $http_cf_ipcountry;
+        proxy_read_timeout 180s;
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+    }}
+}}
+"""
+        self.ssh.write_file("/etc/nginx/sites-available/icebadger", site)
+        self.ssh.run("rm -f /etc/nginx/sites-enabled/*; "
+                     "ln -sf /etc/nginx/sites-available/icebadger "
+                     "/etc/nginx/sites-enabled/icebadger")
+        code, out = self.ssh.run("nginx -t")
         if code != 0:
-            raise RuntimeError(f"pre-setup.sh failed (exit {code}) — see log above")
-        self.log("[+] pre-setup.sh finished")
+            raise RuntimeError("nginx config test failed:\n" + out[-1200:])
+        self.ssh.run("systemctl restart nginx", check=True)
+        self.log("[+] nginx configured and restarted")
+
+    def configure_firewall(self):
+        self.set_pct(64)
+        self.log("[*] Configuring UFW (SSH open, 80/443 Cloudflare-only)")
+        # SSH first, always, so the deploy can never lock itself out.
+        self.ssh.run("ufw allow 22/tcp comment 'SSH Access' >/dev/null 2>&1 || true")
+        cf = self.ssh.run(
+            "curl -s --max-time 10 https://www.cloudflare.com/ips-v4 || true")[1]
+        cidrs = [c.strip() for c in cf.split() if "/" in c]
+        if cidrs:
+            rules = "; ".join(
+                f"ufw allow proto tcp from {c} to any port 80,443 "
+                f"comment 'Cloudflare' >/dev/null 2>&1" for c in cidrs)
+            self.ssh.run(rules + " || true", timeout=180)
+        self.ssh.run("ufw allow in on lo >/dev/null 2>&1 || true; "
+                     "ufw deny 5000/tcp comment 'app port, nginx only' "
+                     ">/dev/null 2>&1 || true; "
+                     "ufw default deny incoming >/dev/null 2>&1 || true; "
+                     "ufw default allow outgoing >/dev/null 2>&1 || true")
+        self.ssh.run("echo y | ufw enable >/dev/null 2>&1 || true")
+        self.log("[+] UFW active")
+
+    def configure_fail2ban(self):
+        self.set_pct(68)
+        self.log("[*] Configuring fail2ban SSH jail")
+        jail = """[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+bantime  = 1h
+findtime = 10m
+maxretry = 5
+backend  = auto
+
+[sshd]
+enabled  = true
+port     = ssh
+maxretry = 5
+bantime  = 1h
+"""
+        self.ssh.write_file("/etc/fail2ban/jail.local", jail)
+        if self.ssh.ok("fail2ban-client -t"):
+            self.ssh.run("systemctl enable fail2ban >/dev/null 2>&1 || true; "
+                         "systemctl restart fail2ban || true")
+            self.log("[+] fail2ban active (5 failures / 10m => 1h ban)")
+        else:
+            self.log("[!] fail2ban config test failed — jail not applied")
+
+    def install_service(self):
+        self.set_pct(74)
+        self.log("[*] Installing systemd service (crimsonpaw.service)")
+        unit = f"""[Unit]
+Description=CRIMSON PAW Advanced Adversary Infrastructure
+After=network.target nginx.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory={self.dir}
+Environment="PATH={self.venv}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="ICEBADGER_DB_PATH={self.dir}/icebadger.db"
+LimitNOFILE=65535
+ExecStart={self.venv}/bin/python3 main.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+Alias=icebadger.service
+"""
+        self.ssh.write_file("/etc/systemd/system/crimsonpaw.service", unit)
+        self.ssh.run("ln -sf /etc/systemd/system/crimsonpaw.service "
+                     "/etc/systemd/system/icebadger.service")
+        if not self.ssh.ok(f"{self.venv}/bin/python3 -m py_compile {self.dir}/main.py"):
+            self.log("[!] main.py syntax check failed — deploy may not start")
+        self.ssh.run("systemctl daemon-reload; systemctl enable crimsonpaw; "
+                     "systemctl restart crimsonpaw", check=True)
+        self.log("[+] service enabled and started")
+
+    def install_cron(self):
+        self.set_pct(78)
+        self.log("[*] Scheduling nightly DB backup (02:00 UTC)")
+        cmd = (f"0 2 * * * {self.venv}/bin/python3 "
+               f"{self.dir}/backup_to_telegram.py "
+               f">> /var/log/crimsonpaw_backup.log 2>&1")
+        self.ssh.run(
+            "(crontab -l 2>/dev/null | grep -v backup_to_telegram.py; "
+            f"echo {shlex.quote(cmd)}) | crontab -")
+        self.log("[+] backup cron installed")
+
+    def run_presetup(self):
+        """Full VPS provisioning, done natively instead of via pre-setup.sh."""
+        self.install_packages()
+        self.build_venv()
+        self.init_db()
+        self.configure_nginx()
+        self.configure_firewall()
+        self.configure_fail2ban()
+        self.install_service()
+        self.install_cron()
 
     def build_venv(self):
         """Railway has no pre-setup.sh: build the venv and install deps here."""
