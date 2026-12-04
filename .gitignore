@@ -4,5 +4,4 @@ __pycache__/
 *.spec
 *.pyc
 shot.png
-_deploy_test.py
-_shot.py
+_*.py
